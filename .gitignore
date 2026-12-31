@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+data/capturas/*.jpg
+data/capturas/*.png
+outputs/graficos/*.png
+.DS_Store
+Thumbs.db

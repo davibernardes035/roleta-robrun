@@ -1,0 +1,22 @@
+{
+  "_descricao": "Coordenadas normalizadas (0.0 a 1.0) para tela 16:9 do ROBRUN. Ajuste com python src/calibrar_tela.py se necessario.",
+  "monitor": 1,
+  "roi_resultado": {
+    "x": 0.468,
+    "y": 0.112,
+    "w": 0.064,
+    "h": 0.100
+  },
+  "roi_aposta_total": {
+    "x": 0.895,
+    "y": 0.125,
+    "w": 0.098,
+    "h": 0.055
+  },
+  "roi_mesa": {
+    "x": 0.020,
+    "y": 0.120,
+    "w": 0.960,
+    "h": 0.720
+  }
+}
