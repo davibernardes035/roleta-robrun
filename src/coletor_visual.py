@@ -63,25 +63,29 @@ def crop_normalized(img: np.ndarray, roi: dict[str, float]) -> np.ndarray:
     return img[y1:y2, x1:x2]
 
 
-def is_betting_table_screen(img: np.ndarray) -> bool:
-    """Detecta se a tela atual e a mesa de apostas (feltro verde dominante no centro)."""
+def get_green_ratio(img: np.ndarray) -> float:
+    """Calcula proporcao de feltro verde na regiao central-inferior da tela."""
     h, w = img.shape[:2]
     sample = img[int(h * 0.45):int(h * 0.78), int(w * 0.12):int(w * 0.88)]
     hsv = cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)
     # Feltro verde da mesa do ROBRUN
-    green_mask = cv2.inRange(hsv, np.array([35, 45, 35]), np.array([90, 255, 220]))
-    green_ratio = float(np.count_nonzero(green_mask)) / float(green_mask.size)
-    return green_ratio > 0.22
+    green_mask = cv2.inRange(hsv, np.array([35, 40, 30]), np.array([95, 255, 230]))
+    return float(np.count_nonzero(green_mask)) / float(green_mask.size)
+
+
+def is_betting_table_screen(img: np.ndarray) -> bool:
+    """Detecta se a tela atual e a mesa de apostas (feltro verde dominante no centro)."""
+    return get_green_ratio(img) > 0.15
 
 
 def classify_badge_color(crop_bgr: np.ndarray) -> str:
     """Estima a cor de fundo do losango (verde, vermelho ou preto), ignorando os digitos brancos."""
     h, w = crop_bgr.shape[:2]
-    center = crop_bgr[int(h * 0.20):int(h * 0.80), int(w * 0.20):int(w * 0.80)]
+    center = crop_bgr[int(h * 0.22):int(h * 0.78), int(w * 0.22):int(w * 0.78)]
     hsv = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
 
     # Ignora pixels muito claros (digitos brancos e borda clara)
-    non_white = (hsv[:, :, 2] < 210) | (hsv[:, :, 1] > 50)
+    non_white = (hsv[:, :, 2] < 210) | (hsv[:, :, 1] > 55)
     if np.count_nonzero(non_white) < 20:
         return "desconhecido"
 
@@ -89,8 +93,9 @@ def classify_badge_color(crop_bgr: np.ndarray) -> str:
     s_vals = hsv[:, :, 1][non_white]
     v_vals = hsv[:, :, 2][non_white]
 
-    green_pixels = np.sum((h_vals >= 35) & (h_vals <= 90) & (s_vals >= 60) & (v_vals >= 40))
-    red_pixels = np.sum(((h_vals <= 12) | (h_vals >= 165)) & (s_vals >= 70) & (v_vals >= 40))
+    green_pixels = np.sum((h_vals >= 38) & (h_vals <= 88) & (s_vals >= 70) & (v_vals >= 40))
+    # Faixa de vermelho mais restrita para nao confundir madeira dourada/marrom com vermelho
+    red_pixels = np.sum(((h_vals <= 8) | (h_vals >= 170)) & (s_vals >= 110) & (v_vals >= 60))
     total = len(h_vals)
 
     if green_pixels / total > 0.18:
@@ -106,9 +111,13 @@ def extract_number_from_ocr(ocr_result: Any) -> tuple[int | None, float]:
     best_num: int | None = None
     best_conf = 0.0
     for item in ocr_result:
-        text = str(item[1]).strip()
-        conf = float(item[2])
-        # Aceita somente strings que contenham apenas digitos (evita ler '4S' do cronometro)
+        # Formato de det+rec: [box, text, conf]; formato de rec-only: [text, conf]
+        if len(item) == 3:
+            text, conf = str(item[1]).strip(), float(item[2])
+        elif len(item) == 2:
+            text, conf = str(item[0]).strip(), float(item[1])
+        else:
+            continue
         clean = text.replace(" ", "")
         if re.fullmatch(r"\d{1,2}", clean):
             val = int(clean)
@@ -125,20 +134,28 @@ def read_result_badge(ocr: RapidOCR, crop_bgr: np.ndarray) -> tuple[int | None, 
 
     badge_color = classify_badge_color(crop_bgr)
 
-    # Tentativa 1: imagem ampliada 3x em BGR
+    # Tentativa 1: imagem ampliada 3x com margem (melhora deteccao de 1 digito)
     up = cv2.resize(crop_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    res, _ = ocr(up)
+    up_pad = cv2.copyMakeBorder(up, 20, 20, 20, 20, cv2.BORDER_REPLICATE)
+    res, _ = ocr(up_pad)
     num, conf = extract_number_from_ocr(res)
 
-    # Tentativa 2 (fallback): mascara de pixels brancos (digitos) invertida
-    if num is None or conf < 0.75:
+    # Tentativa 2 (fallback): mascara de pixels brancos (digitos) invertida + rec direto
+    if num is None or conf < 0.80:
         gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY_INV)
-        thresh_bgr = cv2.cvtColor(thresh, cv2.COLOR_GRAY2BGR)
-        res2, _ = ocr(thresh_bgr)
-        num2, conf2 = extract_number_from_ocr(res2)
-        if num2 is not None and conf2 > conf:
-            num, conf = num2, conf2
+        # Isola digitos brancos brilhantes no centro do losango
+        h, w = gray.shape
+        inner = gray[int(h * 0.15):int(h * 0.85), int(w * 0.15):int(w * 0.85)]
+        _, thresh = cv2.threshold(inner, 195, 255, cv2.THRESH_BINARY_INV)
+        # So tenta reconhecimento direto se houver pixels de texto suficientes (evita ruido)
+        dark_ratio = float(np.count_nonzero(thresh == 0)) / float(thresh.size)
+        if 0.02 <= dark_ratio <= 0.45:
+            thresh_pad = cv2.copyMakeBorder(thresh, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            thresh_bgr = cv2.cvtColor(thresh_pad, cv2.COLOR_GRAY2BGR)
+            res2, _ = ocr(thresh_bgr, use_det=False, use_cls=False, use_rec=True)
+            num2, conf2 = extract_number_from_ocr(res2)
+            if num2 is not None and conf2 > conf:
+                num, conf = num2, conf2
 
     return num, conf, badge_color
 
@@ -204,6 +221,7 @@ def run_live_collector(
     minha_aposta_alvo: str,
     minha_aposta_valor: float | None,
     save_table_image: bool,
+    debug: bool = False,
 ) -> None:
     rois = load_rois(config_path)
     monitor_idx = int(rois.get("monitor", 1))
@@ -218,15 +236,20 @@ def run_live_collector(
     candidate_num: int | None = None
     candidate_streak = 0
     absent_streak = 0
+    last_saved_num: int | None = None
 
     last_table_frame: np.ndarray | None = None
     last_total_bet: float | None = None
+    frame_count = 0
+    last_debug_ts = 0.0
 
     print("\n=== COLETOR VISUAL PASSIVO DO ROBRUN INICIADO ===")
     print(f"CSV destino    : {csv_path}")
     print(f"Proximo ID     : #{next_id}")
     if minha_aposta_alvo:
         print(f"Experimento    : alvo='{minha_aposta_alvo}', valor={minha_aposta_valor}")
+    if debug:
+        print("Modo DEBUG     : ATIVADO")
     print("Pressione Ctrl+C para encerrar com seguranca.\n")
 
     with mss.mss() as sct:
@@ -238,17 +261,20 @@ def run_live_collector(
         try:
             while True:
                 t0 = time.perf_counter()
+                frame_count += 1
                 raw = sct.grab(monitor)
                 frame = cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
 
-                on_table = is_betting_table_screen(frame)
+                green_ratio = get_green_ratio(frame)
+                on_table = green_ratio > 0.15
 
                 if on_table:
-                    # Atualiza o ultimo estado conhecido da mesa e da aposta total
+                    # Atualiza o ultimo estado conhecido da mesa (e le aposta total a cada 3 frames)
                     last_table_frame = crop_normalized(frame, rois["roi_mesa"])
-                    bet_val = read_total_bet(ocr, crop_normalized(frame, rois["roi_aposta_total"]))
-                    if bet_val is not None:
-                        last_total_bet = bet_val
+                    if frame_count % 3 == 0:
+                        bet_val = read_total_bet(ocr, crop_normalized(frame, rois["roi_aposta_total"]))
+                        if bet_val is not None:
+                            last_total_bet = bet_val
 
                     # Voltou para a mesa -> rearma o detector para o proximo giro
                     if state == "AGUARDANDO_SUMIR":
@@ -256,21 +282,33 @@ def run_live_collector(
                         candidate_num = None
                         candidate_streak = 0
                         absent_streak = 0
-                else:
-                    # Na tela da roleta, tambem atualiza a aposta total se visivel
-                    bet_val = read_total_bet(ocr, crop_normalized(frame, rois["roi_aposta_total"]))
-                    if bet_val is not None:
-                        last_total_bet = bet_val
 
+                    if debug and (time.perf_counter() - last_debug_ts >= 1.2):
+                        last_debug_ts = time.perf_counter()
+                        print(f"[DEBUG] tela=MESA (verde={green_ratio:.2f}) | estado={state} | aposta={last_total_bet}")
+                else:
                     crop_res = crop_normalized(frame, rois["roi_resultado"])
                     num, conf, badge_color = read_result_badge(ocr, crop_res)
 
                     valid_read = False
-                    if num is not None and conf >= 0.70:
+                    if num is not None:
                         official_color = get_color(num)
-                        # Aceita se a cor bater com a oficial OU se a confianca do OCR for muito alta
-                        if badge_color == official_color or conf >= 0.90:
+                        if (badge_color == official_color and conf >= 0.55) or conf >= 0.82:
                             valid_read = True
+
+                    if debug and (time.perf_counter() - last_debug_ts >= 1.2):
+                        last_debug_ts = time.perf_counter()
+                        print(
+                            f"[DEBUG] tela=ROLETA (verde={green_ratio:.2f}) | estado={state} "
+                            f"| ocr={num} ({conf:.0%}) | cor={badge_color} | valido={valid_read}"
+                        )
+
+                    # Se estava aguardando sumir mas ja apareceu OUTRO numero valido, rearma na hora
+                    if state == "AGUARDANDO_SUMIR" and valid_read and num != last_saved_num:
+                        state = "ESPERANDO_RESULTADO"
+                        candidate_num = None
+                        candidate_streak = 0
+                        absent_streak = 0
 
                     if state == "ESPERANDO_RESULTADO":
                         if valid_read:
@@ -282,6 +320,11 @@ def run_live_collector(
 
                             # Exige 2 leituras consecutivas iguais para confirmar estabilidade
                             if candidate_streak >= 2 and candidate_num is not None:
+                                # Le a aposta total neste momento tambem (caso nao tenha passado pela mesa)
+                                bet_val = read_total_bet(ocr, crop_normalized(frame, rois["roi_aposta_total"]))
+                                if bet_val is not None:
+                                    last_total_bet = bet_val
+
                                 mesa_rel = ""
                                 if save_table_image and last_table_frame is not None:
                                     mesa_path = captures_dir / f"mesa_{next_id:04d}.jpg"
@@ -312,6 +355,7 @@ def run_live_collector(
                                     f"| OCR: {conf:.0%} | Aposta total: {bet_str}{mesa_tag}"
                                 )
 
+                                last_saved_num = candidate_num
                                 next_id += 1
                                 state = "AGUARDANDO_SUMIR"
                                 candidate_num = None
@@ -325,7 +369,7 @@ def run_live_collector(
                     elif state == "AGUARDANDO_SUMIR":
                         if not valid_read:
                             absent_streak += 1
-                            if absent_streak >= 3:
+                            if absent_streak >= 2:
                                 state = "ESPERANDO_RESULTADO"
                                 absent_streak = 0
                         else:
@@ -347,6 +391,7 @@ def main() -> None:
     parser.add_argument("--valor", type=float, default=None, help="Valor fixo da sua aposta.")
     parser.add_argument("--sem-foto-mesa", action="store_true", help="Nao salvar imagem da mesa antes do giro.")
     parser.add_argument("--test-image", type=Path, default=None, help="Testar leitura OCR em uma imagem salva.")
+    parser.add_argument("--debug", action="store_true", help="Exibe diagnostico ao vivo da tela e do OCR.")
     args = parser.parse_args()
 
     if args.test_image is not None:
@@ -361,6 +406,7 @@ def main() -> None:
         minha_aposta_alvo=args.alvo,
         minha_aposta_valor=args.valor,
         save_table_image=not args.sem_foto_mesa,
+        debug=args.debug,
     )
 
 

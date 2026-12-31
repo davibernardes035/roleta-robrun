@@ -70,7 +70,7 @@ def build_feature_matrix(df: pd.DataFrame, lags: int = 5, use_bet_features: bool
         if "minha_aposta_valor" in work.columns and work["minha_aposta_valor"].notna().any():
             feats["minha_aposta_valor"] = work["minha_aposta_valor"].fillna(0.0)
         if "minha_aposta_alvo" in work.columns:
-            alvo = work["minha_aposta_alvo"].fillna("").astype(str).str.lower().str.strip()
+            alvo = work["minha_aposta_alvo"].astype("object").fillna("").astype(str).str.lower().str.strip()
             if (alvo == "vermelho").any() or (alvo == "preto").any():
                 feats["alvo_vermelho"] = (alvo == "vermelho").astype(float)
                 feats["alvo_preto"] = (alvo == "preto").astype(float)
